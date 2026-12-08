@@ -10,6 +10,7 @@ import {
   EMOTIONS,
   GENRES,
   MAX_CACHE_SIZE,
+  NO_VALUE,
   RISK,
   SENTIMENT,
   TQ,
@@ -30,8 +31,8 @@ import {
   makeDataFromResponse,
   makeViewabilityDataFromResponse,
   mobianBrandSafetySubmodule,
-  pendingVpTargeting,
-  resetVpGptTargeting,
+  pendingSlotTargeting,
+  resetSlotTargeting,
   setTargeting,
   viewabilityTargetingData,
   dep,
@@ -1303,14 +1304,14 @@ describe('Mobian RTD Submodule', function () {
       detectDeviceTypeStub = sinon.stub(dep, 'detectDeviceType').returns(2);
       viewabilityTargetingData.clear();
       viewabilityTargetingData.set(COSMO_URL, ROWS);
-      resetVpGptTargeting();
+      resetSlotTargeting();
     });
 
     afterEach(function () {
       window.googletag = originalGoogletag;
       detectDeviceTypeStub.restore();
       viewabilityTargetingData.clear();
-      resetVpGptTargeting();
+      resetSlotTargeting();
     });
 
     it('should not touch GPT when the flag is off', function () {
@@ -1320,7 +1321,7 @@ describe('Mobian RTD Submodule', function () {
       expect(getTargeting(['gpt_lb_a'], { params: { advertiserTargeting: [VP] } })).to.deep.equal({ gpt_lb_a: LB_PREDICTION });
       expect(slot.setConfig.called).to.equal(false);
       expect(listeners).to.deep.equal([]);
-      expect(pendingVpTargeting.size).to.equal(0);
+      expect(pendingSlotTargeting.size).to.equal(0);
     });
 
     it('should write the returned keys to the matching slot only', function () {
@@ -1361,12 +1362,12 @@ describe('Mobian RTD Submodule', function () {
       fire('slotRequested');
       expect(lb.setConfig.calledOnceWith({ targeting: LB_PREDICTION })).to.equal(true);
       expect(gal.setConfig.calledOnceWith({ targeting: GAL_PREDICTION })).to.equal(true);
-      expect(pendingVpTargeting.size).to.equal(0);
+      expect(pendingSlotTargeting.size).to.equal(0);
     });
 
     it('should write a slot defined after the auction at the next slotRequested', function () {
       getTargeting(['gpt_lb_a']);
-      expect(pendingVpTargeting.has('gpt_lb_a')).to.equal(true);
+      expect(pendingSlotTargeting.has('gpt_lb_a')).to.equal(true);
 
       const slot = makeSlot('gpt_lb_a');
       slots = [slot];
@@ -1671,6 +1672,268 @@ describe('Mobian RTD Submodule', function () {
         expect(requestedUrls.filter((url) => url.startsWith('https://quality.outcomes.net/')).length).to.equal(1);
       } finally {
         history.replaceState({}, '', originalHref);
+      }
+    });
+
+    describe('when ortb2 site.page differs from the current location', function () {
+      // getContextData caches by URL across tests, so each test uses its own URLs
+      let testCount = 0;
+      let nextArticle;
+      const nextArticleResponse = JSON.stringify({
+        results: { mobianRisk: 'high', mobianSentiment: 'negative', mobianEmotions: [], mobianThemes: ['crime'] }
+      });
+      const contextUrl = (pageUrl) => `https://prebid.outcomes.net/api/prebid/v1/assessment/async?url=${encodeURIComponent(pageUrl)}`;
+      let originalHref;
+      let requestedUrls;
+      let heldUrls;
+      let heldLookups;
+
+      beforeEach(function () {
+        originalHref = getPageUrl();
+        requestedUrls = [];
+        heldUrls = new Set();
+        heldLookups = new Map();
+        ajaxStub = sinon.stub(dep, 'ajaxBuilder').returns(function (url, callbacks) {
+          requestedUrls.push(url);
+          const respond = () => callbacks.success(url === contextUrl(nextArticle) ? nextArticleResponse : mockResponse);
+          if (heldUrls.has(url)) {
+            heldLookups.set(url, respond);
+          } else {
+            respond();
+          }
+        });
+        testCount++;
+        nextArticle = `https://example.com/next-article-${testCount}/`;
+        history.pushState({}, '', `/mobian-current-article-${testCount}`);
+        bidReqConfig.ortb2Fragments.global.site.page = nextArticle;
+      });
+
+      afterEach(function () {
+        history.replaceState({}, '', originalHref);
+        resetSlotTargeting();
+      });
+
+      const runAuction = (rawConfig) => new Promise((resolve) => {
+        mobianBrandSafetySubmodule.getBidRequestData(bidReqConfig, resolve, rawConfig);
+      });
+
+      it('should request advertiser data for the current location without useAuctionPageUrl', async function () {
+        await runAuction({ params: { advertiserTargeting: true } });
+
+        expect(requestedUrls).to.deep.equal([contextUrl(getPageUrl())]);
+        expect(bidReqConfig.ortb2Fragments.global.site.ext.data).to.deep.equal(mockContextKeyValues);
+      });
+
+      it('should request advertiser data for site.page with useAuctionPageUrl', async function () {
+        await runAuction({ params: { advertiserTargeting: true, useAuctionPageUrl: true } });
+
+        expect(requestedUrls).to.deep.equal([contextUrl(nextArticle)]);
+        expect(bidReqConfig.ortb2Fragments.global.site.ext.data).to.deep.equal({
+          mobian_risk: 'high',
+          mobian_sentiment: 'negative',
+          mobian_themes: ['crime'],
+        });
+      });
+
+      const slotTargetingParams = { publisherTargeting: [RISK, SENTIMENT, EMOTIONS, THEMES, AP_VALUES], updatePublisherTargeting: true };
+      const nextArticleSlotTargeting = {
+        mobian_risk: 'high',
+        mobian_sentiment: 'negative',
+        mobian_emotions: NO_VALUE,
+        mobian_themes: ['crime'],
+        mobian_ap_a0: NO_VALUE,
+        mobian_ap_a1: NO_VALUE,
+        mobian_ap_p0: NO_VALUE,
+        mobian_ap_p1: NO_VALUE,
+      };
+      const allNoValue = Object.fromEntries(Object.keys(nextArticleSlotTargeting).map((key) => [key, NO_VALUE]));
+      const currentArticleSlotTargeting = {
+        mobian_risk: 'low',
+        mobian_sentiment: 'positive',
+        mobian_emotions: ['affection'],
+        mobian_themes: NO_VALUE,
+        mobian_ap_a0: NO_VALUE,
+        mobian_ap_a1: ['2313', '12'],
+        mobian_ap_p0: ['1231231', '212'],
+        mobian_ap_p1: ['231', '419'],
+      };
+
+      // Starts an auction for one ad unit and returns its id; awaits the callback unless the lookup is held.
+      async function startAuction(code, page, rawConfig, { wait = true } = {}) {
+        const request = { ...bidReqConfig, adUnits: [{ code }], ortb2Fragments: { global: { site: { page, ext: { data: {} } } } } };
+        const done = new Promise((resolve) => mobianBrandSafetySubmodule.getBidRequestData(request, resolve, rawConfig));
+        if (wait) await done;
+        return request.auctionId;
+      }
+
+      const endAuction = (codes, rawConfig, auctionId) => mobianBrandSafetySubmodule.getTargetingData(codes, rawConfig, {}, { auctionId });
+
+      it('should not return slot targeting without updatePublisherTargeting', async function () {
+        const rawConfig = { params: { publisherTargeting: true, advertiserTargeting: true } };
+        const auctionId = await startAuction('slot_a', nextArticle, rawConfig);
+
+        expect(endAuction(['slot_a'], rawConfig, auctionId)).to.deep.equal({});
+        expect(setKeyValueSpy.called).to.equal(false);
+      });
+
+      it('should return slot targeting for site.page, with NO_VALUE for keys without data', async function () {
+        const rawConfig = { params: slotTargetingParams };
+        const auctionId = await startAuction('slot_a', nextArticle, rawConfig);
+
+        expect(requestedUrls).to.deep.equal([contextUrl(nextArticle)]);
+        expect(endAuction(['slot_a'], rawConfig, auctionId)).to.deep.equal({ slot_a: nextArticleSlotTargeting });
+        expect(setKeyValueSpy.called).to.equal(false, 'page-level targeting is not rewritten');
+      });
+
+      it('should set an auction id when the request has none, and keep one it has', async function () {
+        const rawConfig = { params: slotTargetingParams };
+        const generated = await startAuction('slot_a', nextArticle, rawConfig);
+        const request = { ...bidReqConfig, auctionId: 'publisher-id', adUnits: [{ code: 'slot_b' }] };
+        await new Promise((resolve) => mobianBrandSafetySubmodule.getBidRequestData(request, resolve, rawConfig));
+
+        expect(generated).to.be.a('string').and.not.equal('');
+        expect(request.auctionId).to.equal('publisher-id');
+      });
+
+      it('should give each auction its own data, including auctions that reuse an ad unit code', async function () {
+        const rawConfig = { params: slotTargetingParams };
+        const first = await startAuction('slot_a', getPageUrl(), rawConfig);
+        const second = await startAuction('slot_a', nextArticle, rawConfig);
+
+        expect(endAuction(['slot_a'], rawConfig, first)).to.deep.equal({ slot_a: currentArticleSlotTargeting });
+        expect(endAuction(['slot_a'], rawConfig, second)).to.deep.equal({ slot_a: nextArticleSlotTargeting });
+      });
+
+      it('should send NO_VALUE, not an earlier page\'s values, when an auction ends before its lookup returns', async function () {
+        const rawConfig = { params: slotTargetingParams };
+        await startAuction('slot_a', getPageUrl(), rawConfig);
+        heldUrls.add(contextUrl(nextArticle));
+        const second = await startAuction('slot_a', nextArticle, rawConfig, { wait: false });
+
+        expect(endAuction(['slot_a'], rawConfig, second)).to.deep.equal({ slot_a: allNoValue });
+      });
+
+      it('should send NO_VALUE for a new ad unit code when the auction ends before its lookup returns', async function () {
+        const rawConfig = { params: slotTargetingParams };
+        heldUrls.add(contextUrl(nextArticle));
+        const auctionId = await startAuction('slot_new', nextArticle, rawConfig, { wait: false });
+
+        expect(endAuction(['slot_new'], rawConfig, auctionId)).to.deep.equal({ slot_new: allNoValue });
+      });
+
+      it('should keep at most MAX_CACHE_SIZE auctions that have not ended, dropping the oldest', async function () {
+        const rawConfig = { params: slotTargetingParams };
+        const auctionIds = [];
+        for (let i = 0; i <= MAX_CACHE_SIZE; i++) {
+          auctionIds.push(await startAuction('slot_a', nextArticle, rawConfig));
+        }
+
+        expect(endAuction(['slot_a'], rawConfig, auctionIds[0])).to.deep.equal({ slot_a: allNoValue });
+        expect(endAuction(['slot_a'], rawConfig, auctionIds[MAX_CACHE_SIZE])).to.deep.equal({ slot_a: nextArticleSlotTargeting });
+      });
+
+      describe('with publisherGptTargeting', function () {
+        const rawConfig = { params: { ...slotTargetingParams, publisherGptTargeting: true } };
+        let originalGoogletag;
+        let slot;
+
+        beforeEach(function () {
+          originalGoogletag = window.googletag;
+          slot = { getAdUnitPath: () => '/1/site/a', getSlotElementId: () => 'slot_a', setConfig: sinon.spy() };
+          window.googletag = { cmd: { push: (fn) => fn() }, pubads: () => ({ getSlots: () => [slot], addEventListener: () => {} }) };
+        });
+
+        afterEach(function () {
+          window.googletag = originalGoogletag;
+        });
+
+        const writes = () => slot.setConfig.args.map(([{ targeting }]) => targeting);
+
+        it('should write the auction\'s targeting to the GPT slot when the auction ends', async function () {
+          const auctionId = await startAuction('slot_a', nextArticle, rawConfig);
+          expect(writes()).to.deep.equal([], 'nothing is written while the auction runs');
+
+          endAuction(['slot_a'], rawConfig, auctionId);
+          expect(writes()).to.deep.equal([nextArticleSlotTargeting]);
+        });
+
+        it('should write NO_VALUE when the auction ends before its lookup returns, and nothing when it returns later', async function () {
+          heldUrls.add(contextUrl(nextArticle));
+          const auctionId = await startAuction('slot_a', nextArticle, rawConfig, { wait: false });
+          endAuction(['slot_a'], rawConfig, auctionId);
+          heldLookups.get(contextUrl(nextArticle))();
+          await new Promise((resolve) => setTimeout(resolve, 0));
+
+          expect(writes()).to.deep.equal([allNoValue]);
+        });
+
+        it('should not write to GPT without publisherGptTargeting', async function () {
+          const auctionId = await startAuction('slot_a', nextArticle, { params: slotTargetingParams });
+          endAuction(['slot_a'], { params: slotTargetingParams }, auctionId);
+
+          expect(slot.setConfig.called).to.equal(false);
+        });
+      });
+
+      it('should leave tq out of the slot targeting and not request it per auction', async function () {
+        const rawConfig = { params: { ...slotTargetingParams, publisherTargeting: [...slotTargetingParams.publisherTargeting, TQ] } };
+        const auctionId = await startAuction('slot_a', nextArticle, rawConfig);
+
+        expect(requestedUrls).to.deep.equal([contextUrl(nextArticle)]);
+        expect(endAuction(['slot_a'], rawConfig, auctionId)).to.deep.equal({ slot_a: nextArticleSlotTargeting });
+      });
+
+      it('should set no slot targeting when tq is the only publisher targeting key', async function () {
+        const rawConfig = { params: { publisherTargeting: [TQ], updatePublisherTargeting: true } };
+        const auctionId = await startAuction('slot_a', nextArticle, rawConfig);
+
+        expect(requestedUrls).to.deep.equal([]);
+        expect(endAuction(['slot_a'], rawConfig, auctionId)).to.deep.equal({});
+      });
+
+      it('should not request anything with updatePublisherTargeting but no publisherTargeting', async function () {
+        await startAuction('slot_a', nextArticle, { params: { updatePublisherTargeting: true } });
+
+        expect(requestedUrls).to.deep.equal([]);
+        expect(setKeyValueSpy.called).to.equal(false);
+      });
+    });
+  });
+
+  describe('page URL argument', function () {
+    it('should request context data for the given URL instead of the current location', async function () {
+      let requestedUrl;
+      ajaxStub = sinon.stub(dep, 'ajaxBuilder').returns(function (url, callbacks) {
+        requestedUrl = url;
+        callbacks.success(mockResponse);
+      });
+
+      await fetchContextData('https://example.com/a?b=1');
+      expect(requestedUrl).to.equal(`https://prebid.outcomes.net/api/prebid/v1/assessment/async?url=${encodeURIComponent('https://example.com/a?b=1')}`);
+    });
+
+    it('should cache context data by the given URL', async function () {
+      const requestedUrls = [];
+      ajaxStub = sinon.stub(dep, 'ajaxBuilder').returns(function (url, callbacks) {
+        requestedUrls.push(url);
+        callbacks.success(mockResponse);
+      });
+      const memoizedFetch = makeMemoizedFetch();
+
+      await memoizedFetch('https://example.com/one');
+      await memoizedFetch('https://example.com/one');
+      await memoizedFetch('https://example.com/two');
+
+      expect(requestedUrls.length).to.equal(2);
+    });
+
+    it('should pass the page URL from getContextAndTrafficQualityData to getContextData', async function () {
+      const getContextDataStub = sinon.stub(dep, 'getContextData').resolves(mockContextData);
+      try {
+        await mobianProvider.getContextAndTrafficQualityData([RISK], 'https://example.com/page');
+        expect(getContextDataStub.calledOnceWithExactly('https://example.com/page')).to.equal(true);
+      } finally {
+        getContextDataStub.restore();
       }
     });
   });

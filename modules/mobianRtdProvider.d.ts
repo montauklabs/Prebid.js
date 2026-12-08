@@ -71,6 +71,21 @@ export interface MobianRtdProviderParams {
    * Defaults to `false`.
    */
   viewabilityBidderTargeting?: boolean;
+  /**
+   * Use auction's `ortb2.site.page` instead of `window.location.href`.
+   * Defaults to `false`.
+   */
+  useAuctionPageUrl?: boolean;
+  /**
+   * Update contextual targeting keys on every auction.
+   * Defaults to `false`.
+   */
+  updatePublisherTargeting?: boolean;
+  /**
+   * Also write the `updatePublisherTargeting` keys straight to the GPT slots.
+   * Defaults to `false`.
+   */
+  publisherGptTargeting?: boolean;
 }
 
 export interface MobianRtdProviderConfig {

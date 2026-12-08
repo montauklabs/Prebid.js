@@ -5,7 +5,7 @@
 import { submodule } from '../src/hook.js';
 import { ajaxBuilder } from '../src/ajax.js';
 import { getGlobal } from '../src/prebidGlobal.js';
-import { deepSetValue, isGptPubadsDefined, isPlainObject, safeJSONParse, logMessage as _logMessage } from '../src/utils.js';
+import { deepSetValue, generateUUID, isGptPubadsDefined, isPlainObject, safeJSONParse, logMessage as _logMessage } from '../src/utils.js';
 import { updateSlotTargetingFromMap } from '../src/utils/gptTargeting.js';
 import { getGptSlotForAdUnitCode, isSlotMatchingAdUnitCode, setKeyValue, subscribeToGamEvent } from '../libraries/gptUtils/gptUtils.js';
 import { detectDeviceType } from '../libraries/userAgentUtils/detailed.js';
@@ -57,10 +57,14 @@ const AP_KEYS = ['a0', 'a1', 'p0', 'p1'];
 // device types from detectDeviceType; anything else is 'o' (other)
 const DEVICE_CODES = { 2: 'd', 4: 'm', 5: 't' };
 const VP_PREDICTION_KEYS = ['likely_viewable', 'probability', 'bucket_percent', 'confidence'];
-// Latest vp targeting per ad unit code that hasn't been written to a GPT slot yet
-export const pendingVpTargeting = new Map();
+// Latest slot targeting per ad unit code that hasn't been written to a GPT slot yet
+export const pendingSlotTargeting = new Map();
 let slotRequestedListenerAdded = false;
 export const viewabilityTargetingData = new Map();
+// Publisher slot targeting per auction id, read back at the auction's end
+export const publisherAuctionTargeting = new Map();
+// default slot target key value
+export const NO_VALUE = 'unknown';
 
 export const MAX_CACHE_SIZE = 10;
 
@@ -86,15 +90,14 @@ const logMessage = (...args) => {
 export function makeMemoizedFetch(maxSize = MAX_CACHE_SIZE) {
   const sanitizedMaxSize = (Number.isFinite(maxSize) && maxSize >= 1) ? Math.floor(maxSize) : MAX_CACHE_SIZE;
   const cache = new Map();
-  return function () {
-    const pageUrl = getPageUrl();
+  return function (pageUrl = getPageUrl()) {
     if (cache.has(pageUrl)) {
       return cache.get(pageUrl);
     }
     if (cache.size >= sanitizedMaxSize) {
       cache.delete(cache.keys().next().value);
     }
-    const pending = fetchContextData()
+    const pending = fetchContextData(pageUrl)
       .then((response) => makeDataFromResponse(response))
       .catch((error) => {
         logMessage('error', error);
@@ -177,9 +180,8 @@ export function makeContextDataToKeyValuesReducer(config) {
   };
 }
 
-export async function fetchContextData() {
-  const pageUrl = encodeURIComponent(getPageUrl());
-  const requestUrl = `${MOBIAN_URL}?url=${pageUrl}`;
+export async function fetchContextData(pageUrl = getPageUrl()) {
+  const requestUrl = `${MOBIAN_URL}?url=${encodeURIComponent(pageUrl)}`;
   const request = dep.ajaxBuilder();
 
   return new Promise((resolve, reject) => {
@@ -271,6 +273,35 @@ export function setTargeting(config, contextData) {
 }
 
 /**
+ * The publisher targeting keys which can be overridden per slot
+ *
+ * @param {MobianResolvedConfig} config
+ * @returns {MobianTargetingKey[]}
+ */
+function getPublisherSlotKeys({ publisherTargeting }) {
+  return publisherTargeting.filter((key) => CONTEXT_KEYS.includes(key));
+}
+
+/**
+ * Publisher targeting for one ad unit: every configured key, with `NO_VALUE` for keys without data.
+ *
+ * @param {MobianResolvedConfig} config
+ * @param {MobianContextData} contextData
+ * @returns {Object<string, string|string[]>}
+ */
+export function makePublisherSlotTargeting(config, contextData) {
+  const { prefix } = config;
+  const publisherTargeting = getPublisherSlotKeys(config);
+  const keyNames = publisherTargeting
+    .flatMap((key) => key === AP_VALUES ? AP_KEYS.map((apKey) => `${prefix}_ap_${apKey}`) : [`${prefix}_${key}`]);
+  const keyValues = Object.fromEntries(Object.entries(contextData)
+    .filter(([key]) => publisherTargeting.includes(key))
+    .reduce(makeContextDataToKeyValuesReducer(config), []));
+  const toTargetingValue = (value) => Array.isArray(value) ? value.map(String) : String(value);
+  return Object.fromEntries(keyNames.map((key) => [key, key in keyValues ? toTargetingValue(keyValues[key]) : NO_VALUE]));
+}
+
+/**
  * @param {Object|string} contextData
  * @returns {MobianContextData}
  */
@@ -319,12 +350,13 @@ export function makeViewabilityDataFromResponse(viewabilityData) {
 
 /**
  * @param {MobianTargetingKey[]} targetingKeys
+ * @param {string} [pageUrl] page to get context data for; defaults to the current location
  * @returns {Promise<MobianContextData>}
  */
-export async function getContextAndTrafficQualityData(targetingKeys) {
+export async function getContextAndTrafficQualityData(targetingKeys, pageUrl) {
   const requests = [];
   if (targetingKeys.some((key) => CONTEXT_KEYS.includes(key))) {
-    requests.push(dep.getContextData());
+    requests.push(dep.getContextData(pageUrl));
   }
   if (targetingKeys.some((key) => TRAFFIC_QUALITY_KEYS.includes(key))) {
     requests.push(dep.getTrafficQualityData());
@@ -410,9 +442,9 @@ function makeVpPredictionKeys(tuple, prefix) {
 }
 
 /**
- * Return viewability targeting for the requested ad units to RTD core. RTD core
- * merges this map into the auction's adserverTargeting before Prebid applies
- * targeting to the primary ad server.
+ * Return slot targeting for the requested ad units to
+ * RTD core. RTD core merges this map into the auction's adserverTargeting before
+ * Prebid applies targeting to the primary ad server.
  *
  * @param {string[]} adUnitCodes
  * @param {MobianRtdProviderConfig} rawConfig
@@ -421,7 +453,24 @@ function makeVpPredictionKeys(tuple, prefix) {
  * @returns {Object}
  */
 export function getTargetingData(adUnitCodes, rawConfig, userConsent, auction) {
-  const { advertiserTargeting, prefix } = getConfig(rawConfig);
+  const config = getConfig(rawConfig);
+  const vpTargeting = getVpTargetingData(adUnitCodes, rawConfig, config, auction);
+  if (rawConfig?.params?.updatePublisherTargeting !== true || !getPublisherSlotKeys(config).length) {
+    return vpTargeting;
+  }
+  // No entry yet means the auction's lookup hasn't finished: send NO_VALUE rather than another page's values.
+  const publisherTargeting = publisherAuctionTargeting.get(auction?.auctionId) || makePublisherSlotTargeting(config, {});
+  publisherAuctionTargeting.delete(auction?.auctionId);
+  if (rawConfig?.params?.publisherGptTargeting === true) {
+    writeTargetingToSlots(Object.fromEntries(adUnitCodes.map((code) => [code, publisherTargeting])));
+  }
+  return adUnitCodes.reduce((byCode, adUnitCode) => {
+    byCode[adUnitCode] = { ...publisherTargeting, ...byCode[adUnitCode] };
+    return byCode;
+  }, vpTargeting);
+}
+
+function getVpTargetingData(adUnitCodes, rawConfig, { advertiserTargeting, prefix }, auction) {
   if (!advertiserTargeting.includes(VP)) {
     return {};
   }
@@ -443,17 +492,17 @@ export function getTargetingData(adUnitCodes, rawConfig, userConsent, auction) {
 }
 
 /**
- * Write stored vp targeting to every GPT slot that matches its ad unit code.
+ * Write stored slot targeting to every GPT slot that matches its ad unit code.
  * A code is dropped once a matching slot exists, so each value is written once.
  */
-function writePendingVpTargeting() {
-  if (!isGptPubadsDefined() || !pendingVpTargeting.size) return;
+function writePendingSlotTargeting() {
+  if (!isGptPubadsDefined() || !pendingSlotTargeting.size) return;
   const slots = window.googletag.pubads().getSlots();
-  pendingVpTargeting.forEach((targeting, code) => {
+  pendingSlotTargeting.forEach((targeting, code) => {
     const matching = slots.filter(isSlotMatchingAdUnitCode(code));
     if (!matching.length) return;
     matching.forEach((slot) => updateSlotTargetingFromMap(slot, targeting));
-    pendingVpTargeting.delete(code);
+    pendingSlotTargeting.delete(code);
   });
 }
 
@@ -465,20 +514,30 @@ function writePendingVpTargeting() {
  */
 function writeVpTargetingToSlots(targetingByCode, prefix) {
   const resetMap = Object.fromEntries(VP_PREDICTION_KEYS.map((key) => [`${prefix}_vp_${key}`, null]));
-  Object.entries(targetingByCode).forEach(([code, kv]) => pendingVpTargeting.set(code, { ...resetMap, ...kv }));
-  writePendingVpTargeting();
+  writeTargetingToSlots(Object.fromEntries(Object.entries(targetingByCode).map(([code, kv]) => [code, { ...resetMap, ...kv }])));
+}
+
+/**
+ * Write targeting straight to the GPT slots, or once they exist.
+ *
+ * @param {Object<string, Object<string, *>>} targetingByCode
+ */
+function writeTargetingToSlots(targetingByCode) {
+  Object.entries(targetingByCode).forEach(([code, kv]) => pendingSlotTargeting.set(code, { ...pendingSlotTargeting.get(code), ...kv }));
+  writePendingSlotTargeting();
   if (!slotRequestedListenerAdded) {
     slotRequestedListenerAdded = true;
     // the page's first GAM request comes before any lazy slot's request
-    subscribeToGamEvent('slotRequested', writePendingVpTargeting);
+    subscribeToGamEvent('slotRequested', writePendingSlotTargeting);
   }
 }
 
 /**
- * Clear stored vp targeting and the slotRequested listener flag.
+ * Clear stored slot targeting and the slotRequested listener flag.
  */
-export function resetVpGptTargeting() {
-  pendingVpTargeting.clear();
+export function resetSlotTargeting() {
+  pendingSlotTargeting.clear();
+  publisherAuctionTargeting.clear();
   slotRequestedListenerAdded = false;
 }
 
@@ -543,18 +602,35 @@ function getBidRequestData(bidReqConfig, callback, rawConfig) {
   const config = getConfig(rawConfig);
   const { advertiserTargeting } = config;
   const shouldRequestViewabilityData = advertiserTargeting.some((key) => VIEWABILITY_KEYS.includes(key));
+  const publisherSlotKeys = getPublisherSlotKeys(config);
+  const shouldUpdatePublisherTargeting = rawConfig?.params?.updatePublisherTargeting === true && publisherSlotKeys.length > 0;
 
-  if (!advertiserTargeting.length) {
+  if (!advertiserTargeting.length && !shouldUpdatePublisherTargeting) {
     callback();
     return;
   }
 
+  const auctionPageUrl = bidReqConfig.ortb2Fragments?.global?.site?.page || getPageUrl();
   const requests = [];
 
   if (advertiserTargeting.length) {
-    requests.push(getContextAndTrafficQualityData(advertiserTargeting)
+    const pageUrl = rawConfig?.params?.useAuctionPageUrl === true ? auctionPageUrl : getPageUrl();
+    requests.push(getContextAndTrafficQualityData(advertiserTargeting, pageUrl)
       .then((contextData) => {
         extendBidRequestConfig(bidReqConfig, contextData, config);
+      }));
+  }
+
+  if (shouldUpdatePublisherTargeting) {
+    // use auctionId as key in `publisherAuctionTargeting` so getTargetingData finds the right data
+    bidReqConfig.auctionId = bidReqConfig.auctionId || generateUUID();
+    const { auctionId } = bidReqConfig;
+    requests.push(getContextAndTrafficQualityData(publisherSlotKeys, auctionPageUrl)
+      .then((contextData) => {
+        if (publisherAuctionTargeting.size >= MAX_CACHE_SIZE) {
+          publisherAuctionTargeting.delete(publisherAuctionTargeting.keys().next().value);
+        }
+        publisherAuctionTargeting.set(auctionId, makePublisherSlotTargeting(config, contextData));
       }));
   }
 

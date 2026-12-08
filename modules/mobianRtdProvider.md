@@ -54,6 +54,13 @@ pbjs.setConfig({
         // Or set it as an array to pick specific targeting keys:
         // publisherTargeting: ['tones', 'risk'],
         // Available values: 'apValues', 'categories', 'emotions', 'genres', 'risk', 'sentiment', 'tg', 'themes', 'tones', 'tq'
+
+        // Get the url from the auction's ortb2.site.page instead of the current URL
+        // useAuctionPageUrl: true,
+        // Update targeting keys on each auction
+        // updatePublisherTargeting: true,
+        // Also write those slot keys straight to the GPT slots
+        // publisherGptTargeting: true,
       }
     }]
   }
