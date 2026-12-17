@@ -219,8 +219,9 @@ export function getViewabilitySlotInfo(adUnitCode, adUnit) {
   if (!network || !site) {
     return undefined;
   }
+  const fileName = `${encodeURIComponent(toViewabilityName(network))}/${encodeURIComponent(toViewabilityName(site))}.json`;
   return {
-    fileUrl: `${MOBIAN_VIEWABILITY_URL}/${encodeURIComponent(network)}/${encodeURIComponent(site)}.json`,
+    fileUrl: `${MOBIAN_VIEWABILITY_URL}/${fileName}`,
     path
   };
 }
@@ -304,8 +305,25 @@ export function makeTrafficQualityDataFromResponse(trafficQualityData) {
 }
 
 /**
+ * Lower-case a GAM name (network, site, ad unit path or slot id) before using it as a
+ * viewability file name or row key.
+ *
+ * GAM ignores case, so the page can spell these differently from what we publish:
+ *   - the page:  `/123456/Site.com/Homepage`, div id `Inline-1`
+ *   - published: file `site.com.json`, row `/123456/site.com/homepage`, slot id `INLINE-1`
+ * Use it everywhere a page value is matched against a published one: the file name,
+ * the stored row keys, and the row lookup.
+ *
+ * @param {string} value
+ * @returns {string}
+ */
+function toViewabilityName(value) {
+  return String(value).toLowerCase();
+}
+
+/**
  * @param {Object|string} viewabilityData
- * @returns {Object<string, Object<string, Array>>} the file's rows: path or path/code → device → [probability, bucket percent, confidence]
+ * @returns {Object<string, Object<string, Array>>} the file's rows, with lower-case keys: path or path/code → device → [probability, bucket percent, confidence]
  */
 export function makeViewabilityDataFromResponse(viewabilityData) {
   const data = typeof viewabilityData === 'string' ? safeJSONParse(viewabilityData) : viewabilityData;
@@ -313,7 +331,10 @@ export function makeViewabilityDataFromResponse(viewabilityData) {
   if (!isPlainObject(data?.rows)) {
     throw new Error('viewability response has no rows');
   }
-  return data.rows;
+  // Store every key lower case. Lookups lower-case too (see toViewabilityName).
+  return Object.fromEntries(
+    Object.entries(data.rows).map(([key, devices]) => [toViewabilityName(key), devices])
+  );
 }
 
 /**
@@ -365,6 +386,7 @@ function isValidTuple(tuple) {
 /**
  * Pick the prediction for an ad unit code: the `<ad unit path>/<ad unit code>`
  * row first, then the `<ad unit path>` row, for the same device only.
+ * Matching ignores case (see toViewabilityName).
  *
  * @param {string} adUnitCode
  * @param {string} device
@@ -380,10 +402,12 @@ function getViewabilityPrediction(adUnitCode, device, adUnit) {
   if (!rows) {
     return ['1'];
   }
-  const slotRow = rows[`${slotInfo.path}/${adUnitCode}`];
+  const pathKey = toViewabilityName(slotInfo.path);
+  const slotKey = `${pathKey}/${toViewabilityName(adUnitCode)}`;
+  const slotRow = rows[slotKey];
   const [result, tuple] = slotRow?.[device] != null
     ? ['3', slotRow[device]]
-    : [slotRow ? '4' : '2', rows[slotInfo.path]?.[device]];
+    : [slotRow ? '4' : '2', rows[pathKey]?.[device]];
   return isValidTuple(tuple) ? [result, tuple] : ['5'];
 }
 

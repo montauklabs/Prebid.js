@@ -217,6 +217,15 @@ describe('Mobian RTD Submodule', function () {
       });
     });
 
+    it('should lower-case the row keys so lookups can ignore case', function () {
+      const devices = { d: [0.4, 40, 'high'] };
+      const response = { rows: { '/1/site/Homepage': devices, '/1/site/article_dtc/INLINE-1': devices } };
+      expect(makeViewabilityDataFromResponse(response)).to.deep.equal({
+        '/1/site/homepage': devices,
+        '/1/site/article_dtc/inline-1': devices,
+      });
+    });
+
     [
       { response: '{invalid', description: 'invalid JSON' },
       { response: {}, description: 'a response without rows' },
@@ -888,6 +897,17 @@ describe('Mobian RTD Submodule', function () {
       expect(callback.calledOnce).to.equal(true);
     });
 
+    // Published file names are lower case; the page may capitalize the site differently.
+    it('should request the lower-case file when the page capitalizes the site', async function () {
+      setSlots(['/36117602/HNP-Seattlepi.com/News/ATF', 'gpt_x']);
+      await runAuction(['gpt_x']);
+
+      expect(requestedUrls).to.deep.equal([SEATTLE_URL]);
+      expect(mobianBrandSafetySubmodule.getTargetingData(['gpt_x'], rawConfig)).to.deep.equal({
+        gpt_x: prediction('3', [0.6, 60, 'low']),
+      });
+    });
+
     it('should set string targeting from the slot row', async function () {
       await runAuction(['gpt_lb_a']);
 
@@ -925,6 +945,41 @@ describe('Mobian RTD Submodule', function () {
 
       expect(mobianBrandSafetySubmodule.getTargetingData(['gpt_lb_a'], rawConfig)).to.deep.equal({
         gpt_lb_a: { mobian_vp_result: '5' },
+      });
+    });
+
+    // The page and the file can spell the same slot in different case (see toViewabilityName).
+    // ATF is '/36117602/hdm-cosmopolitan/homepage/atf' (lower case) in COSMO_ROWS.
+    [
+      {
+        description: 'the page path is `Homepage/ATF` and the file has `homepage/atf`',
+        pagePath: '/36117602/hdm-cosmopolitan/Homepage/ATF',
+        adUnitCode: 'gpt_lb_a',
+        rows: COSMO_ROWS,
+        expected: prediction('3', [0.4291, 40, 'high']),
+      },
+      {
+        description: 'the ad unit code is `Inline-1` and the file has `INLINE-1`',
+        pagePath: ATF,
+        adUnitCode: 'Inline-1',
+        rows: { [ATF]: COSMO_ROWS[ATF], [`${ATF}/INLINE-1`]: { d: [0.4875, 45, 'high'] } },
+        expected: prediction('3', [0.4875, 45, 'high']),
+      },
+      {
+        description: 'the slot has no row and the path row is in another case',
+        pagePath: '/36117602/hdm-cosmopolitan/HOMEPAGE/atf',
+        adUnitCode: 'Inline-1',
+        rows: COSMO_ROWS,
+        expected: prediction('2', [0.3041, 30, 'high']),
+      },
+    ].forEach(({ description, pagePath, adUnitCode, rows, expected }) => {
+      it(`should ignore case when ${description}`, async function () {
+        setSlots([pagePath, adUnitCode]);
+        responses[COSMO_URL] = JSON.stringify({ rows });
+        await runAuction([adUnitCode]);
+
+        const targeting = mobianBrandSafetySubmodule.getTargetingData([adUnitCode], rawConfig);
+        expect(targeting).to.deep.equal({ [adUnitCode]: expected });
       });
     });
 
